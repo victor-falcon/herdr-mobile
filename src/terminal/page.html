@@ -51,6 +51,19 @@
   term.parser.registerCsiHandler({ prefix: "?", final: "h" }, trackMouseEncoding(true));
   term.parser.registerCsiHandler({ prefix: "?", final: "l" }, trackMouseEncoding(false));
 
+  // OSC 52: a program copying to the clipboard (Claude Code's /copy, tmux, vim).
+  // Only writes go to the phone's clipboard; a "?" asking to read it is ignored.
+  term.parser.registerOscHandler(52, function (data) {
+    var b64 = data.slice(data.indexOf(";") + 1);
+    if (!b64 || b64 === "?") return true;
+    try {
+      var bin = atob(b64), bytes = new Uint8Array(bin.length);
+      for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      post({ type: "copy", text: new TextDecoder().decode(bytes) });
+    } catch (e) {}
+    return true;
+  });
+
   // The app takes keyboard input in its own field; keep xterm's hidden textarea
   // from grabbing focus and the keyboard on a tap.
   var ta = term.textarea;

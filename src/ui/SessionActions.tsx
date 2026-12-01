@@ -53,6 +53,12 @@ export function SessionActions({ session, onClose, children }: { session: Sessio
               />
             )}
             <SheetAction
+              label="Select text"
+              icon="text-outline"
+              detail="Pick a piece of the output to copy"
+              onPress={run(() => router.push({ pathname: "/output/[key]", params: { key: session.key } }))}
+            />
+            <SheetAction
               label="Copy output"
               icon="copy-outline"
               detail="The screen and up to 1000 lines of history"

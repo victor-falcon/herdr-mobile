@@ -2,6 +2,7 @@
 // only after xterm has drawn them, so a slow phone gets a repaint instead of
 // an endless backlog.
 import { forwardRef, memo, useEffect, useImperativeHandle, useRef, useState } from "react";
+import * as Clipboard from "expo-clipboard";
 import { Linking, Text, View } from "react-native";
 import { WebView } from "react-native-webview";
 import { toBase64, utf8Encode } from "../hc/bytes";
@@ -189,6 +190,7 @@ export const TerminalView = memo(forwardRef<TerminalHandle, Props>(function Term
     }
     else if (msg.type === "tap") onTap?.();
     else if (msg.type === "link" && /^https?:\/\//i.test(msg.url)) Linking.openURL(msg.url).catch(() => {});
+    else if (msg.type === "copy" && typeof msg.text === "string") Clipboard.setStringAsync(msg.text).catch(() => {});
     else if (msg.type === "back") onSwipeBack?.();
     else if (msg.type === "input") stream.current?.write(utf8Encode(msg.data));
     else if (msg.type === "size") {
