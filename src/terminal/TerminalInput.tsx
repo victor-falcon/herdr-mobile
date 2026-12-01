@@ -7,6 +7,7 @@ import * as Clipboard from "expo-clipboard";
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState, type RefObject } from "react";
 import { ActivityIndicator, Alert, Keyboard, Pressable, Text, TextInput, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { onPastedImage, RICH_PASTE_INPUT, type PastedImage } from "../../modules/rich-paste";
 import { utf8Encode } from "../hc/bytes";
 import { HcError, type HcConnection } from "../hc/connection";
 import { updateSettings, useSettings } from "../settings";
@@ -15,7 +16,6 @@ import { corners, MorphPressable, type Corners } from "../ui/press";
 import { fonts, makeStyles, shape, space, typography, useColors } from "../ui/theme";
 import { CLUSTER_START, KEY_ROWS, hcKeyName, keyBytes, type BarKey } from "./keys";
 import type { TerminalHandle } from "./TerminalView";
-import { enterSends, SEND_DELAY_MS, withoutTypedNewline, type Change } from "./composer";
 import { typedText, withCtrl } from "./typing";
 
 export type TerminalInputHandle = { openKeyboard(): void };
@@ -30,6 +30,15 @@ type Props = {
 
 const NAMED: Record<string, string> = { " ": "space", "\x7f": "backspace", "\r": "enter" };
 
+/** The two fields that take images, told apart when one arrives. */
+const MESSAGE_FIELD = `${RICH_PASTE_INPUT}-message`;
+const DIRECT_FIELD = `${RICH_PASTE_INPUT}-direct`;
+
+/** terminal.put takes at most this much. */
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+
+const EXTENSIONS: Record<string, string> = { "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp", "image/heic": "heic" };
+
 export const TerminalInput = forwardRef<TerminalInputHandle, Props>(function TerminalInput({ sessionKey, route, terminal, keyboardHeight }, ref) {
   const colors = useColors();
   const styles = useStyles();
@@ -39,12 +48,11 @@ export const TerminalInput = forwardRef<TerminalInputHandle, Props>(function Ter
   const [ctrl, setCtrl] = useState(false);
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
+  const [uploading, setUploading] = useState(false);
   const capture = useRef<TextInput>(null);
   const composer = useRef<TextInput>(null);
   const mirror = useRef("");
   const latest = useRef("");
-  const lastChange = useRef<Change | null>(null);
-  const pendingSend = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const fail = (e: unknown) => Alert.alert("Could not reach it", e instanceof Error ? e.message : String(e));
   const call = (method: string, params: object) => route.conn.call(method, { terminal: route.address, ...params });
@@ -54,25 +62,16 @@ export const TerminalInput = forwardRef<TerminalInputHandle, Props>(function Ter
     capture.current?.clear();
   };
 
-  const cancelPendingSend = () => {
-    if (pendingSend.current) clearTimeout(pendingSend.current);
-    pendingSend.current = null;
-  };
-
   const changeText = (next: string) => {
     latest.current = next;
     setText(next);
   };
 
   useEffect(() => {
-    cancelPendingSend();
     changeText("");
-    lastChange.current = null;
     setCtrl(false);
     resetMirror();
   }, [sessionKey]);
-
-  useEffect(() => cancelPendingSend, []);
 
   /** Bytes to the terminal; false when it is not attached yet. */
   const write = (chars: string) => {
@@ -105,14 +104,53 @@ export const TerminalInput = forwardRef<TerminalInputHandle, Props>(function Ter
     if (!write(out)) call("terminal.keys", { keys: [...out].map((c) => NAMED[c] ?? c) }).catch(fail);
   };
 
-  // The clipboard as one paste: wrapped when the program asked for bracketed
-  // paste, so a multi-line paste doesn't run line by line.
-  const paste = async () => {
-    const clip = (await Clipboard.getStringAsync()).replace(/\r?\n/g, "\r");
+  /** Text as one paste: wrapped when the program asked for bracketed paste, so a multi-line paste doesn't run line by line. */
+  const pasteText = (raw: string) => {
+    const clip = raw.replace(/\r?\n/g, "\r");
     if (!clip) return;
     const wrapped = terminal.current?.bracketedPaste() ? `\x1b[200~${clip}\x1b[201~` : clip;
     if (!write(wrapped)) call("terminal.send", { text: clip }).catch(fail);
   };
+
+  // An agent can't see the phone's clipboard, but it reads a file by its path:
+  // the image goes beside the terminal on its machine, and its path goes where
+  // the image was pasted, the draft or the terminal.
+  const attachImage = async (data: string, mime: string, into: "message" | "direct") => {
+    if (data.length * 0.75 > MAX_IMAGE_BYTES) return Alert.alert("Image too big", "It can be at most 8 MB.");
+    setUploading(true);
+    try {
+      const name = `image-${Date.now()}.${EXTENSIONS[mime] ?? "png"}`;
+      const r = await call("terminal.put", { name, data });
+      if (typeof r?.path !== "string") throw new Error("It did not say where the image landed.");
+      if (into === "message") {
+        const draft = latest.current;
+        changeText(draft + (draft && !/\s$/.test(draft) ? " " : "") + r.path + " ");
+      } else pasteText(r.path + " ");
+    } catch (e) {
+      fail(e);
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  // The paste key: an image on the clipboard (a copied screenshot) as one, else its text.
+  const paste = async () => {
+    if (await Clipboard.hasImageAsync()) {
+      const image = await Clipboard.getImageAsync({ format: "png" });
+      const data = image?.data.replace(/^data:[^,]*,/, "");
+      if (data) return attachImage(data, "image/png", message ? "message" : "direct");
+    }
+    pasteText(await Clipboard.getStringAsync());
+  };
+
+  // Images Gboard inserts (its clipboard, stickers, GIFs) or a field's own Paste
+  // brings. The listener is set once; the ref always holds this render's handler.
+  const imageHandler = useRef<(e: PastedImage) => void>(() => {});
+  imageHandler.current = (e) => {
+    if (e.error) return Alert.alert(e.error === "too_big" ? "Image too big" : "Could not read the image", e.error === "too_big" ? "It can be at most 8 MB." : "The keyboard gave an image this app can't open.");
+    if (e.data) void attachImage(e.data, e.mime, e.input === MESSAGE_FIELD ? "message" : "direct");
+  };
+  useEffect(() => onPastedImage((e) => imageHandler.current(e)), []);
 
   const onCaptureChange = (next: string) => {
     const out = typedText(mirror.current, next);
@@ -131,7 +169,6 @@ export const TerminalInput = forwardRef<TerminalInputHandle, Props>(function Ter
 
   /** Sends the draft, pasted and submitted; `then` runs once it went out. */
   const send = async (draft: string, force = false, then?: () => void) => {
-    cancelPendingSend();
     const body = draft.trimEnd();
     if (!body.trim() || sending) return;
     setSending(true);
@@ -157,21 +194,6 @@ export const TerminalInput = forwardRef<TerminalInputHandle, Props>(function Ter
   // agent, then ctrl+enter, which has the agent take it right away (or does
   // nothing when it is idle).
   const sendNow = () => send(latest.current, false, () => write(keyBytes("ctrl+enter", false)) || call("terminal.keys", { keys: ["ctrl+enter"] }).catch(fail));
-
-  // Enter types a newline, and a lone newline the user typed sends. Dictation
-  // apps paste line breaks as Enter too, but right after or right before a burst
-  // of text; those stay as newlines in the message.
-  const onMessageChange = (next: string) => {
-    const now = Date.now();
-    const prev = latest.current;
-    cancelPendingSend();
-    const message = withoutTypedNewline(prev, next);
-    if (message !== null && enterSends(lastChange.current, now)) {
-      pendingSend.current = setTimeout(() => void send(message), SEND_DELAY_MS);
-    }
-    lastChange.current = { at: now, grew: next.length - prev.length };
-    changeText(next);
-  };
 
   // Android keeps a hidden field focused after the keyboard is dismissed; blur
   // first so focusing opens the keyboard again.
@@ -235,23 +257,26 @@ export const TerminalInput = forwardRef<TerminalInputHandle, Props>(function Ter
           <Pressable style={styles.field} onPress={() => composer.current?.focus()} accessible={false}>
             <TextInput
               ref={composer}
+              nativeID={MESSAGE_FIELD}
               style={styles.input}
               value={text}
-              onChangeText={onMessageChange}
+              onChangeText={changeText}
               placeholder="Message"
               placeholderTextColor={colors.onSurfaceVariant}
               autoCorrect
               spellCheck
+              // Enter only breaks the line; the send button is the one way to send.
               multiline
               submitBehavior="newline"
             />
           </Pressable>
-          <SendButton busy={sending} disabled={!text.trim()} onPress={() => void send(text)} />
+          <SendButton busy={sending || uploading} disabled={!text.trim()} onPress={() => void send(text)} />
         </View>
       ) : (
         <View style={{ height: bottom }}>
           <TextInput
             ref={capture}
+            nativeID={DIRECT_FIELD}
             style={styles.capture}
             defaultValue=""
             onChangeText={onCaptureChange}
